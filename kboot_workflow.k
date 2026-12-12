@@ -91,12 +91,18 @@ fn wf_load_step(db: const kboot_orm::Db&, workflow_id: const u8[:], step_key: co
     return false;
 }
 
+// Save a workflow step checkpoint without ever overwriting an already-completed (or compensated) step.
 fn wf_save_step(db: const kboot_orm::Db&, workflow_id: const u8[:], step_key: const u8[:],
                 status: const u8[:], result_json: const u8[:]) -> kboot_ddd::DomainError {
     let stmt, err = kboot_orm::db_prepare(db, """
-        INSERT OR REPLACE INTO _kboot_workflow_steps
+        INSERT INTO _kboot_workflow_steps
             (workflow_id, step_key, status, result_json, compensated, completed_at_ms)
         VALUES (?, ?, ?, ?, 0, ?)
+        ON CONFLICT(workflow_id, step_key) DO UPDATE SET
+            status = excluded.status,
+            result_json = excluded.result_json,
+            completed_at_ms = excluded.completed_at_ms
+        WHERE _kboot_workflow_steps.status != 'completed'
         """);
     if kboot_ddd::is_err(err) { return err; }
     defer kboot_orm::sqlite_finalize(stmt);
@@ -141,45 +147,65 @@ fn wf_mark_compensated(db: const kboot_orm::Db&, workflow_id: const u8[:], step_
     return kboot_orm::sqlite_changes(db.handle) > 0;
 }
 
-// Deliver an external signal (e.g. human approval decision) to a suspended workflow and resume it.
+// Deliver an external signal atomically inside BEGIN IMMEDIATE:
+// inserts the signal and wakes the workflow if currently parked on that signal (prevents lost wakeup).
 fn wf_deliver_signal(db: const kboot_orm::Db&, workflow_id: const u8[:], signal_name: const u8[:],
                      payload_json: const u8[:]) -> kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
     let sid = kboot_ddd::entity_id_new("sig");
     let now = kboot_ddd::now_ms();
     let stmt, err = kboot_orm::db_prepare(db, """
         INSERT INTO _kboot_workflow_signals (id, workflow_id, signal_name, payload_json, consumed, created_at_ms)
         VALUES (?, ?, ?, ?, 0, ?)
         """);
-    if kboot_ddd::is_err(err) { return err; }
+    if kboot_ddd::is_err(err) {
+        let _ = kboot_orm::db_rollback(db);
+        return err;
+    }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, sid.raw[..]);
     let _ = kboot_orm::sqlite_bind_text(stmt, 2, workflow_id);
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, signal_name);
     let _ = kboot_orm::sqlite_bind_text(stmt, 4, payload_json);
     let _ = kboot_orm::sqlite_bind_int(stmt, 5, now);
-    let _ = kboot_orm::sqlite_step(stmt);
+    let rc = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if rc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return kboot_ddd::err_infra("wf_signal_insert_failed", "failed persisting workflow signal");
+    }
 
     let upd, eu = kboot_orm::db_prepare(db, """
         UPDATE _kboot_workflows
         SET status = 'running', waiting_signal = '', updated_at_ms = ?
         WHERE id = ? AND status = 'waiting_signal' AND waiting_signal = ?
         """);
-    if kboot_ddd::is_err(eu) { return eu; }
+    if kboot_ddd::is_err(eu) {
+        let _ = kboot_orm::db_rollback(db);
+        return eu;
+    }
     let _ = kboot_orm::sqlite_bind_int(upd, 1, now);
     let _ = kboot_orm::sqlite_bind_text(upd, 2, workflow_id);
     let _ = kboot_orm::sqlite_bind_text(upd, 3, signal_name);
     let _ = kboot_orm::sqlite_step(upd);
     kboot_orm::sqlite_finalize(upd);
-    return kboot_ddd::ok_err();
+    return kboot_orm::db_commit(db);
 }
 
-// Wait for a named signal. If already delivered (or memoized), consumes it and returns true;
-// otherwise suspends the workflow durably in status='waiting_signal' and returns false.
+// Atomically wait for a named signal inside BEGIN IMMEDIATE:
+// checks memoized step -> checks & consumes unconsumed signal -> or parks workflow in 'waiting_signal'.
+// Serialized with wf_deliver_signal so a signal can never be stranded while workflow is parked.
 fn wf_wait_signal(db: const kboot_orm::Db&, workflow_id: const u8[:], signal_name: const u8[:],
                   payload_out: u8[>..]&) -> bool {
     var step_key: u8[>..] = [];
     format(step_key, "signal:", signal_name);
+
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return false; }
+
     if wf_load_step(db, workflow_id, step_key[..], payload_out) {
+        let _ = kboot_orm::db_rollback(db);
         return true;
     }
 
@@ -188,7 +214,10 @@ fn wf_wait_signal(db: const kboot_orm::Db&, workflow_id: const u8[:], signal_nam
         WHERE workflow_id = ? AND signal_name = ? AND consumed = 0
         ORDER BY created_at_ms ASC LIMIT 1
         """);
-    if kboot_ddd::is_err(err) { return false; }
+    if kboot_ddd::is_err(err) {
+        let _ = kboot_orm::db_rollback(db);
+        return false;
+    }
     let _ = kboot_orm::sqlite_bind_text(sel, 1, workflow_id);
     let _ = kboot_orm::sqlite_bind_text(sel, 2, signal_name);
     if kboot_orm::sqlite_step(sel) == kboot_orm::SQLITE_ROW {
@@ -196,21 +225,47 @@ fn wf_wait_signal(db: const kboot_orm::Db&, workflow_id: const u8[:], signal_nam
         var pay: u8[>..] = []; kboot_orm::stmt_text(sel, 1, pay);
         kboot_orm::sqlite_finalize(sel);
 
-        let upd, eu = kboot_orm::db_prepare(db, "UPDATE _kboot_workflow_signals SET consumed = 1 WHERE id = ?");
-        if !kboot_ddd::is_err(eu) {
-            let _ = kboot_orm::sqlite_bind_text(upd, 1, sig_id[..]);
-            let _ = kboot_orm::sqlite_step(upd);
-            kboot_orm::sqlite_finalize(upd);
+        let upd, eu = kboot_orm::db_prepare(db,
+            "UPDATE _kboot_workflow_signals SET consumed = 1 WHERE id = ? AND consumed = 0");
+        if kboot_ddd::is_err(eu) {
+            let _ = kboot_orm::db_rollback(db);
+            return false;
         }
-        let _ = wf_save_step(db, workflow_id, step_key[..], "completed", pay[..]);
+        let _ = kboot_orm::sqlite_bind_text(upd, 1, sig_id[..]);
+        let _ = kboot_orm::sqlite_step(upd);
+        kboot_orm::sqlite_finalize(upd);
+        if kboot_orm::sqlite_changes(db.handle) == 0 {
+            let _ = kboot_orm::db_rollback(db);
+            return false;
+        }
+        let esave = wf_save_step(db, workflow_id, step_key[..], "completed", pay[..]);
+        if kboot_ddd::is_err(esave) {
+            let _ = kboot_orm::db_rollback(db);
+            return false;
+        }
+        let wake, ew = kboot_orm::db_prepare(db, """
+            UPDATE _kboot_workflows
+            SET status = 'running', waiting_signal = '', updated_at_ms = ?
+            WHERE id = ? AND status NOT IN ('completed', 'failed')
+            """);
+        if !kboot_ddd::is_err(ew) {
+            let _ = kboot_orm::sqlite_bind_int(wake, 1, kboot_ddd::now_ms());
+            let _ = kboot_orm::sqlite_bind_text(wake, 2, workflow_id);
+            let _ = kboot_orm::sqlite_step(wake);
+            kboot_orm::sqlite_finalize(wake);
+        }
+        if kboot_ddd::is_err(kboot_orm::db_commit(db)) { return false; }
         payload_out.append(pay[..]);
         return true;
     }
     kboot_orm::sqlite_finalize(sel);
 
-    // Park workflow durably until signal arrives
-    let park, ep = kboot_orm::db_prepare(db,
-        "UPDATE _kboot_workflows SET status = 'waiting_signal', waiting_signal = ?, updated_at_ms = ? WHERE id = ?");
+    // Park workflow durably until signal arrives (only if non-terminal)
+    let park, ep = kboot_orm::db_prepare(db, """
+        UPDATE _kboot_workflows
+        SET status = 'waiting_signal', waiting_signal = ?, updated_at_ms = ?
+        WHERE id = ? AND status = 'running'
+        """);
     if !kboot_ddd::is_err(ep) {
         let _ = kboot_orm::sqlite_bind_text(park, 1, signal_name);
         let _ = kboot_orm::sqlite_bind_int(park, 2, kboot_ddd::now_ms());
@@ -218,30 +273,86 @@ fn wf_wait_signal(db: const kboot_orm::Db&, workflow_id: const u8[:], signal_nam
         let _ = kboot_orm::sqlite_step(park);
         kboot_orm::sqlite_finalize(park);
     }
+    let _ = kboot_orm::db_commit(db);
     return false;
 }
 
+// Durable sleep checkpoint: suspends workflow until `wake_at_ms` unless already elapsed or memoized.
+fn wf_sleep(db: const kboot_orm::Db&, workflow_id: const u8[:], sleep_key: const u8[:],
+            wake_at_ms: i64, now_ms: i64) -> bool {
+    var step_key: u8[>..] = [];
+    format(step_key, "sleep:", sleep_key);
+    var dummy: u8[>..] = [];
+    if wf_load_step(db, workflow_id, step_key[..], dummy) {
+        return true;
+    }
+    if now_ms >= wake_at_ms {
+        let _ = wf_save_step(db, workflow_id, step_key[..], "completed", "{\"woke\":true}");
+        return true;
+    }
+    let park, ep = kboot_orm::db_prepare(db, """
+        UPDATE _kboot_workflows
+        SET status = 'sleeping', wake_at_ms = ?, updated_at_ms = ?
+        WHERE id = ? AND status = 'running'
+        """);
+    if !kboot_ddd::is_err(ep) {
+        let _ = kboot_orm::sqlite_bind_int(park, 1, wake_at_ms);
+        let _ = kboot_orm::sqlite_bind_int(park, 2, now_ms);
+        let _ = kboot_orm::sqlite_bind_text(park, 3, workflow_id);
+        let _ = kboot_orm::sqlite_step(park);
+        kboot_orm::sqlite_finalize(park);
+    }
+    return false;
+}
+
+// Wake all sleeping workflows whose wake_at_ms <= now_ms. Returns number of woken workflows.
+fn wf_wake_due_sleepers(db: const kboot_orm::Db&, now_ms: i64) -> i64 {
+    let stmt, err = kboot_orm::db_prepare(db, """
+        UPDATE _kboot_workflows
+        SET status = 'running', wake_at_ms = 0, updated_at_ms = ?
+        WHERE status = 'sleeping' AND wake_at_ms > 0 AND wake_at_ms <= ?
+        """);
+    if kboot_ddd::is_err(err) { return 0; }
+    let _ = kboot_orm::sqlite_bind_int(stmt, 1, now_ms);
+    let _ = kboot_orm::sqlite_bind_int(stmt, 2, now_ms);
+    let _ = kboot_orm::sqlite_step(stmt);
+    kboot_orm::sqlite_finalize(stmt);
+    return kboot_orm::sqlite_changes(db.handle);
+}
+
 fn wf_complete(db: const kboot_orm::Db&, workflow_id: const u8[:], output_json: const u8[:]) -> kboot_ddd::DomainError {
-    let stmt, err = kboot_orm::db_prepare(db,
-        "UPDATE _kboot_workflows SET status = 'completed', output_json = ?, updated_at_ms = ? WHERE id = ?");
+    let stmt, err = kboot_orm::db_prepare(db, """
+        UPDATE _kboot_workflows
+        SET status = 'completed', output_json = ?, waiting_signal = '', wake_at_ms = 0, updated_at_ms = ?
+        WHERE id = ? AND status NOT IN ('completed', 'failed')
+        """);
     if kboot_ddd::is_err(err) { return err; }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, output_json);
     let _ = kboot_orm::sqlite_bind_int(stmt, 2, kboot_ddd::now_ms());
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, workflow_id);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if kboot_orm::sqlite_changes(db.handle) == 0 {
+        return kboot_ddd::err_conflict("wf_already_terminal", "workflow is already completed or failed");
+    }
     return kboot_ddd::ok_err();
 }
 
 fn wf_fail(db: const kboot_orm::Db&, workflow_id: const u8[:], error_msg: const u8[:]) -> kboot_ddd::DomainError {
-    let stmt, err = kboot_orm::db_prepare(db,
-        "UPDATE _kboot_workflows SET status = 'failed', error_msg = ?, updated_at_ms = ? WHERE id = ?");
+    let stmt, err = kboot_orm::db_prepare(db, """
+        UPDATE _kboot_workflows
+        SET status = 'failed', error_msg = ?, waiting_signal = '', wake_at_ms = 0, updated_at_ms = ?
+        WHERE id = ? AND status NOT IN ('completed', 'failed')
+        """);
     if kboot_ddd::is_err(err) { return err; }
     let _ = kboot_orm::sqlite_bind_text(stmt, 1, error_msg);
     let _ = kboot_orm::sqlite_bind_int(stmt, 2, kboot_ddd::now_ms());
     let _ = kboot_orm::sqlite_bind_text(stmt, 3, workflow_id);
     let _ = kboot_orm::sqlite_step(stmt);
     kboot_orm::sqlite_finalize(stmt);
+    if kboot_orm::sqlite_changes(db.handle) == 0 {
+        return kboot_ddd::err_conflict("wf_already_terminal", "workflow is already completed or failed");
+    }
     return kboot_ddd::ok_err();
 }
 
