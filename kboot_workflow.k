@@ -367,3 +367,45 @@ fn wf_status(db: const kboot_orm::Db&, workflow_id: const u8[:], status_out: u8[
     }
     return false;
 }
+
+// ---------------------------------------------------------------------------
+// Compile-Time Declarative `@WorkflowDef` Auto-Discovery (v0.4.0)
+// Workflows live in `namespace kboot_workflows`:
+//   @kboot_workflow::WorkflowDef("payout_saga", 1)
+//   fn kboot_workflows::payout_saga(db: const kboot_orm::Db&, ctx: Ctx&, workflow_id: const u8[:]) -> bool
+// ---------------------------------------------------------------------------
+
+fn dispatch_workflow<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, workflow_id: const u8[:]) -> bool, kboot_ddd::DomainError {
+    let sel, es = kboot_orm::db_prepare(db, "SELECT workflow_name FROM _kboot_workflows WHERE id = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return false, es; }
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, workflow_id);
+    if kboot_orm::sqlite_step(sel) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(sel);
+        return false, kboot_ddd::err_not_found("workflow", workflow_id);
+    }
+    var wf_name: u8[>..] = [];
+    kboot_orm::stmt_text(sel, 0, wf_name);
+    kboot_orm::sqlite_finalize(sel);
+
+    const for <Name, Runner, Meta> in decorated<WorkflowDef, namespace kboot_workflows> {
+        if Meta.name == wf_name[..] {
+            let done = Runner(db, ctx, workflow_id);
+            return done, kboot_ddd::ok_err();
+        }
+    }
+    return false, kboot_ddd::err_not_found("workflow_def", wf_name[..]);
+}
+
+fn workflows_manifest_json(out: u8[>..]&) {
+    out.push('[');
+    var count: i64 = 0;
+    const for <Name, Runner, Meta> in decorated<WorkflowDef, namespace kboot_workflows> {
+        if count > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"name\":"); json::format_string(out, Meta.name);
+        out.append(",\"version\":"); json::format_int(out, Meta.version);
+        out.push('}');
+        count += 1;
+    }
+    out.push(']');
+}
