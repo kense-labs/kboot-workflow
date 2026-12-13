@@ -1,15 +1,16 @@
 # kboot-workflow
 
-Part of [**KBoot**](https://github.com/kense-labs/kboot) — the full-stack DDD web framework for the [K programming language](https://github.com/kense-labs/klang) (inspired by Laravel for Rust).
+Durable checkpointed workflow and Saga engine for [**KBoot**](https://github.com/kense-labs/kboot) — the 100% Pure-K full-stack web and microservices framework for the [K programming language](https://github.com/kense-labs/klang).
 
-## Overview
+## Core Capabilities
 
-- **Module**: `kboot_workflow` (`kboot_workflow.k`)
-- **Description**: Durable multi-step checkpointed workflow engine for KBoot: deterministic step memoization (`wf_step`), atomic signal wait/deliver (`BEGIN IMMEDIATE`), durable sleep timers, Saga compensation preservation, and terminal immutability.
+- **Module**: `kboot_workflow` (`kboot_workflow.k`) — formally verified by `WorkflowSignal.tla`.
+- **Deterministic Execution**: `@WorkflowDef` auto-discovery, memoized `wf_step` checkpoints, and durable sleep timers.
+- **Zero Lost Wakeups & Saga Safety**: Atomic `BEGIN IMMEDIATE` signal wait/deliver (`wf_wait_signal` / `wf_deliver_signal`), single signal consumption, Saga compensation preservation (`wf_mark_compensated`), and immutable terminal states.
 
 ## Development & Testing
 
-This repository is mounted as a Git submodule at `packages/kboot-workflow` inside [`kense-labs/kboot`](https://github.com/kense-labs/kboot):
+Mounted as a Git submodule at `packages/kboot-workflow` inside [`kense-labs/kboot`](https://github.com/kense-labs/kboot):
 
 ```bash
 git clone --recursive https://github.com/kense-labs/kboot.git
