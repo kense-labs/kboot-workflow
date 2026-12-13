@@ -1,6 +1,6 @@
 package {
     name = "kboot_workflow"
-    version = "0.4.0"
+    version = "0.5.0"
     license = "MIT"
     description = "Laravel-for-Rust style Durable Workflows: persistent multi-step execution surviving restarts/deploys with memoized checkpoints, Signal/Approval suspension, durable timers, and Saga compensation."
     edition = "2026"
