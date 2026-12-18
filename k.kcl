@@ -5,7 +5,7 @@ package {
     description = "100% Pure-K Durable Workflows: persistent multi-step execution surviving restarts/deploys with memoized checkpoints, Signal/Approval suspension, durable timers, and Saga compensation."
     edition = "2026"
 }
-toolchain { version = ">=0.4.0" }
+toolchain { version = ">=0.8.3" }
 dependencies {
     kboot_ddd = { path = "../kboot-ddd" }
     kboot_orm = { path = "../kboot-orm" }
