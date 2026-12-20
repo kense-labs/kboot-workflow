@@ -1128,3 +1128,96 @@ fn agent_decision_count(db: const kboot_orm::Db&, workflow_id: const u8[:], deci
     let _ = kboot_orm::sqlite_bind_text(sel, 2, decision);
     return if kboot_orm::sqlite_step(sel) == kboot_orm::SQLITE_ROW { kboot_orm::sqlite_col_int(sel, 0) } else { 0 };
 }
+
+// ---------------------------------------------------------------------------
+// Async-First `@AsyncWorkflowDef`, Non-Blocking Signal Wait & `WorkflowRunGuard`
+// ---------------------------------------------------------------------------
+
+decorator AsyncWorkflowDef(name: const u8[:]) on async fn;
+
+struct WorkflowRunGuard {
+    db: kboot_orm::Db = kboot_orm::Db { .. },
+    wf_id: u8[64] = [0; 64],
+    wf_id_len: i32 = 0,
+    active: bool = false,
+    settled: bool = false,
+}
+
+fn wf_run_guard_open(db: kboot_orm::Db, wf_id: const u8[:]) -> WorkflowRunGuard {
+    var g = WorkflowRunGuard { db: db, active: wf_id.len > 0, settled: false, .. };
+    let n = if wf_id.len > 64 { 64 } else { wf_id.len };
+    for i in n { g.wf_id[i] = wf_id[i]; }
+    g.wf_id_len = n as! i32;
+    return g;
+}
+
+fn wf_run_guard_complete(g: WorkflowRunGuard&, output_json: const u8[:] = "{}") -> bool {
+    if !g.active || g.settled { return false; }
+    let e = wf_complete(g.db, g.wf_id[..g.wf_id_len], output_json);
+    if !kboot_ddd::is_err(e) {
+        g.settled = true;
+        g.active = false;
+        return true;
+    }
+    return false;
+}
+
+fn wf_run_guard_park(g: WorkflowRunGuard&) {
+    g.settled = true;
+    g.active = false;
+}
+
+fn dispose(g: WorkflowRunGuard&) {
+    if g.active && !g.settled {
+        g.active = false;
+        let _ = wf_fail(g.db, g.wf_id[..g.wf_id_len], "async_workflow_cancelled_or_unsettled");
+    }
+}
+
+// Non-blocking cancellable workflow signal waiter using cooperative `await delay_ms(poll_ms)`.
+async fn wf_wait_signal_async(db: kboot_orm::Db, workflow_id: const u8[:], signal_name: const u8[:],
+                              poll_ms: i64, timeout_ms: i64, payload_out: u8[>..]&) -> bool {
+    let eff_poll = if poll_ms > 0 { poll_ms } else { 10 };
+    let deadline = kboot_ddd::now_ms() + (if timeout_ms > 0 { timeout_ms } else { 5000 });
+    var tmp: u8[>..] = [];
+    loop {
+        tmp.clear();
+        let got, err = wf_wait_signal_checked(db, workflow_id, signal_name, signal_name, tmp);
+        if kboot_ddd::is_err(err) { return false; }
+        if got {
+            payload_out.clear();
+            payload_out.append(tmp[..]);
+            return true;
+        }
+        if kboot_ddd::now_ms() >= deadline { return false; }
+        let _ = await delay_ms(eff_poll);
+    }
+    return false;
+}
+
+// Compile-time async workflow dispatcher for `@AsyncWorkflowDef("name")` in `namespace kboot_workflows`.
+// Handler signature: `async fn kboot_workflows::my_wf(db: kboot_orm::Db, ctx: Ctx&, wf_id: const u8[:]) -> bool`
+// (returns true if completed, false if parked waiting on signal/sleep).
+async fn dispatch_async_workflow<Ctx>(db: kboot_orm::Db, ctx: Ctx&, workflow_id: const u8[:]) -> bool {
+    var wf_name: u8[>..] = [];
+    {
+        using var st = kboot_orm::db_stmt_using(db, "SELECT workflow_name FROM _kboot_workflows WHERE id = ? LIMIT 1");
+        if st.stmt == 0 { return false; }
+        let _ = kboot_orm::sqlite_bind_text(st.stmt, 1, workflow_id);
+        if kboot_orm::sqlite_step(st.stmt) != kboot_orm::SQLITE_ROW { return false; }
+        kboot_orm::stmt_text(st.stmt, 0, wf_name);
+    }
+    using var run = wf_run_guard_open(db, workflow_id);
+    const for <Name, Handler, Meta> in decorated<AsyncWorkflowDef, namespace kboot_workflows> {
+        if wf_name[..] == Meta.name {
+            let done = await Handler(db, ctx, workflow_id);
+            if done {
+                let _ = wf_run_guard_complete(run, "{}");
+                return true;
+            }
+            wf_run_guard_park(run);
+            return false;
+        }
+    }
+    return false;
+}
