@@ -680,3 +680,202 @@ fn fail(wf: WorkflowHandle, db: const kboot_orm::Db&, reason: const u8[:]) -> kb
 fn status(wf: WorkflowHandle, db: const kboot_orm::Db&, status_out: u8[>..]&) -> bool {
     return wf_status(db, wf.id[..], status_out);
 }
+
+// ---------------------------------------------------------------------------
+// Kense OS M6 AI/Agent Workflow Budget Guard & Cooperative Cancellation
+// Formally verified by specs/tla/WorkflowBudgetCancel.tla
+// ---------------------------------------------------------------------------
+
+const WF_CHARGE_OK: i32 = 1;
+const WF_CHARGE_REPLAYED: i32 = 2;
+const WF_CHARGE_EXHAUSTED: i32 = -1;
+const WF_CHARGE_CANCELLED: i32 = -2;
+const WF_CHARGE_REVOKED: i32 = -3;
+
+fn init_workflow_guard_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
+    return kboot_orm::db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_workflow_guards (
+            workflow_id TEXT PRIMARY KEY,
+            max_units INTEGER NOT NULL,
+            spent_units INTEGER NOT NULL DEFAULT 0,
+            policy_epoch INTEGER NOT NULL DEFAULT 1,
+            cancelled INTEGER NOT NULL DEFAULT 0,
+            cancel_reason TEXT NOT NULL DEFAULT '',
+            updated_at_ms INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS _kboot_workflow_charges (
+            workflow_id TEXT NOT NULL,
+            step_key TEXT NOT NULL,
+            units INTEGER NOT NULL,
+            charged_at_ms INTEGER NOT NULL,
+            PRIMARY KEY (workflow_id, step_key)
+        );
+        """);
+}
+
+fn wf_guard_init(db: const kboot_orm::Db&, workflow_id: const u8[:],
+                 max_units: i64, policy_epoch: i64) -> kboot_ddd::DomainError {
+    if workflow_id.len == 0 || max_units < 0 || policy_epoch < 0 {
+        return kboot_ddd::err_validation("wf_guard", "workflow_id required and max_units/policy_epoch must be non-negative");
+    }
+    let ins, ei = kboot_orm::db_prepare(db, """
+        INSERT INTO _kboot_workflow_guards (workflow_id, max_units, spent_units, policy_epoch, cancelled, cancel_reason, updated_at_ms)
+        VALUES (?, ?, 0, ?, 0, '', ?)
+        ON CONFLICT(workflow_id) DO NOTHING
+        """);
+    if kboot_ddd::is_err(ei) { return ei; }
+    let _ = kboot_orm::sqlite_bind_text(ins, 1, workflow_id);
+    let _ = kboot_orm::sqlite_bind_int(ins, 2, max_units);
+    let _ = kboot_orm::sqlite_bind_int(ins, 3, policy_epoch);
+    let _ = kboot_orm::sqlite_bind_int(ins, 4, kboot_ddd::now_ms());
+    let rc = kboot_orm::sqlite_step(ins);
+    kboot_orm::sqlite_finalize(ins);
+    if rc != kboot_orm::SQLITE_DONE {
+        return kboot_ddd::err_infra("wf_guard_init_failed", "failed initializing workflow budget guard");
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Atomically deduct budget units for a workflow step with idempotent step replay,
+// cooperative cancellation check, and tool authorization policy_epoch revocation fence.
+fn wf_budget_charge(db: const kboot_orm::Db&, workflow_id: const u8[:], step_key: const u8[:],
+                    cost_units: i64, current_policy_epoch: i64) -> i32, kboot_ddd::DomainError {
+    if workflow_id.len == 0 || step_key.len == 0 || cost_units <= 0 {
+        return 0, kboot_ddd::err_validation("wf_budget_charge", "workflow_id, step_key, and positive cost_units required");
+    }
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+
+    // 1. Idempotent step replay check: never double-charge an already committed step on crash recovery
+    let csel, ces = kboot_orm::db_prepare(db,
+        "SELECT units FROM _kboot_workflow_charges WHERE workflow_id = ? AND step_key = ? LIMIT 1");
+    if kboot_ddd::is_err(ces) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, ces;
+    }
+    let _ = kboot_orm::sqlite_bind_text(csel, 1, workflow_id);
+    let _ = kboot_orm::sqlite_bind_text(csel, 2, step_key);
+    if kboot_orm::sqlite_step(csel) == kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(csel);
+        let _ = kboot_orm::db_commit(db);
+        return WF_CHARGE_REPLAYED, kboot_ddd::ok_err();
+    }
+    kboot_orm::sqlite_finalize(csel);
+
+    // 2. Inspect budget, cancellation, and policy_epoch under serialized transaction lock
+    let gsel, ges = kboot_orm::db_prepare(db,
+        "SELECT max_units, spent_units, policy_epoch, cancelled FROM _kboot_workflow_guards WHERE workflow_id = ? LIMIT 1");
+    if kboot_ddd::is_err(ges) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, ges;
+    }
+    let _ = kboot_orm::sqlite_bind_text(gsel, 1, workflow_id);
+    if kboot_orm::sqlite_step(gsel) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(gsel);
+        let _ = kboot_orm::db_rollback(db);
+        return 0, kboot_ddd::err_not_found("workflow_guard", workflow_id);
+    }
+    let max_u = kboot_orm::sqlite_col_int(gsel, 0);
+    let spent_u = kboot_orm::sqlite_col_int(gsel, 1);
+    let guard_epoch = kboot_orm::sqlite_col_int(gsel, 2);
+    let cancelled = kboot_orm::sqlite_col_int(gsel, 3);
+    kboot_orm::sqlite_finalize(gsel);
+
+    if cancelled != 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return WF_CHARGE_CANCELLED, kboot_ddd::err_concurrency("workflow execution cancelled");
+    }
+    if current_policy_epoch > guard_epoch {
+        let _ = kboot_orm::db_rollback(db);
+        return WF_CHARGE_REVOKED, kboot_ddd::err_forbidden("workflow tool authorization revoked");
+    }
+    if spent_u + cost_units > max_u {
+        let _ = kboot_orm::db_rollback(db);
+        return WF_CHARGE_EXHAUSTED, kboot_ddd::err_forbidden("workflow budget exhausted");
+    }
+
+    // 3. Atomically record step charge and increment spent_units
+    let now = kboot_ddd::now_ms();
+    let cins, cie = kboot_orm::db_prepare(db,
+        "INSERT INTO _kboot_workflow_charges (workflow_id, step_key, units, charged_at_ms) VALUES (?, ?, ?, ?)");
+    if kboot_ddd::is_err(cie) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, cie;
+    }
+    let _ = kboot_orm::sqlite_bind_text(cins, 1, workflow_id);
+    let _ = kboot_orm::sqlite_bind_text(cins, 2, step_key);
+    let _ = kboot_orm::sqlite_bind_int(cins, 3, cost_units);
+    let _ = kboot_orm::sqlite_bind_int(cins, 4, now);
+    let crc = kboot_orm::sqlite_step(cins);
+    kboot_orm::sqlite_finalize(cins);
+    if crc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, kboot_ddd::err_infra("wf_charge_insert_failed", "failed recording workflow step charge");
+    }
+
+    let gup, gue = kboot_orm::db_prepare(db,
+        "UPDATE _kboot_workflow_guards SET spent_units = spent_units + ?, updated_at_ms = ? WHERE workflow_id = ? AND cancelled = 0 AND spent_units + ? <= max_units");
+    if kboot_ddd::is_err(gue) {
+        let _ = kboot_orm::db_rollback(db);
+        return 0, gue;
+    }
+    let _ = kboot_orm::sqlite_bind_int(gup, 1, cost_units);
+    let _ = kboot_orm::sqlite_bind_int(gup, 2, now);
+    let _ = kboot_orm::sqlite_bind_text(gup, 3, workflow_id);
+    let _ = kboot_orm::sqlite_bind_int(gup, 4, cost_units);
+    let grc = kboot_orm::sqlite_step(gup);
+    kboot_orm::sqlite_finalize(gup);
+    if grc != kboot_orm::SQLITE_DONE || kboot_orm::sqlite_changes(db.handle) == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return WF_CHARGE_EXHAUSTED, kboot_ddd::err_concurrency("concurrent budget/cancel race rejected");
+    }
+
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return WF_CHARGE_OK, kboot_ddd::ok_err();
+}
+
+// Cooperatively cancel a running workflow/training/agent job so no future steps can charge or execute.
+fn wf_cancel(db: const kboot_orm::Db&, workflow_id: const u8[:], reason: const u8[:]) -> bool, kboot_ddd::DomainError {
+    if workflow_id.len == 0 { return false, kboot_ddd::err_validation("workflow_id", "workflow_id is required"); }
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let now = kboot_ddd::now_ms();
+    let up, eu = kboot_orm::db_prepare(db,
+        "UPDATE _kboot_workflow_guards SET cancelled = 1, cancel_reason = ?, updated_at_ms = ? WHERE workflow_id = ?");
+    if kboot_ddd::is_err(eu) {
+        let _ = kboot_orm::db_rollback(db);
+        return false, eu;
+    }
+    let _ = kboot_orm::sqlite_bind_text(up, 1, reason);
+    let _ = kboot_orm::sqlite_bind_int(up, 2, now);
+    let _ = kboot_orm::sqlite_bind_text(up, 3, workflow_id);
+    let urc = kboot_orm::sqlite_step(up);
+    kboot_orm::sqlite_finalize(up);
+    let changed = urc == kboot_orm::SQLITE_DONE && kboot_orm::sqlite_changes(db.handle) > 0;
+    let wup, weu = kboot_orm::db_prepare(db,
+        "UPDATE _kboot_workflows SET status = 'cancelled', updated_at_ms = ? WHERE id = ? AND status NOT IN ('completed', 'failed')");
+    if !kboot_ddd::is_err(weu) {
+        let _ = kboot_orm::sqlite_bind_int(wup, 1, now);
+        let _ = kboot_orm::sqlite_bind_text(wup, 2, workflow_id);
+        let _ = kboot_orm::sqlite_step(wup);
+        kboot_orm::sqlite_finalize(wup);
+    }
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    return changed, kboot_ddd::ok_err();
+}
+
+fn wf_guard_status(db: const kboot_orm::Db&, workflow_id: const u8[:],
+                   max_out: i64&, spent_out: i64&, cancelled_out: bool&) -> bool {
+    let sel, es = kboot_orm::db_prepare(db,
+        "SELECT max_units, spent_units, cancelled FROM _kboot_workflow_guards WHERE workflow_id = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return false; }
+    defer kboot_orm::sqlite_finalize(sel);
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, workflow_id);
+    if kboot_orm::sqlite_step(sel) != kboot_orm::SQLITE_ROW { return false; }
+    max_out = kboot_orm::sqlite_col_int(sel, 0);
+    spent_out = kboot_orm::sqlite_col_int(sel, 1);
+    cancelled_out = kboot_orm::sqlite_col_int(sel, 2) != 0;
+    return true;
+}

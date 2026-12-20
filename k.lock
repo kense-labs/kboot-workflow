@@ -1,8 +1,8 @@
 KLOCK	1
 project	kboot_workflow	.	0.5.0	75fdbaf92a8b2596887e8a4674a04a4fe32ab83acbc50e030611539dbcaf17d7
-path	kboot_ddd	../kboot-ddd	0.5.0		5d0883cf6ea179fbf90cf0703f1d083715e539495c850b00a78c5e00dc8fc2a4	
-path	kboot_orm	../kboot-orm	0.5.0		0c6c399e5e61cc54e12e825f08b54b090533f58ff0901771b477062c5f39e31e	
+path	kboot_ddd	../kboot-ddd	0.5.0		41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	
+path	kboot_orm	../kboot-orm	0.5.0		275ca4e2c0ecf4d44b61d6ecff17596b84c443c47e9eccad1f93821e7b261eda	
 edge	0	1	run	
 edge	0	2	run	
 edge	2	1	run	
-checksum	5fcb93772a3913a3302d5024345db36222e05d61c750e8990b24311871ce82be
+checksum	c6de93f8485a4ceefea23264b6ab2c263b7baddee5578aca6480d75b85d804bd

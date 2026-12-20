@@ -349,5 +349,38 @@ fn main() {
     assert(wfh2.compensate(db, "s_comp"));
     assert(wfh2.fail(db, "aborted").is_ok());
 
+    // Kense OS M6 AI/Agent Workflow Budget Guard & Cooperative Cancellation
+    assert(kboot_workflow::init_workflow_guard_tables(db).is_ok());
+    var wf_ag: u8[>..] = [];
+    assert(kboot_workflow::wf_start(db, "agent_run", "orgA/proj1", "{}", wf_ag).is_ok());
+    assert(kboot_workflow::wf_guard_init(db, wf_ag[..], 100, 2).is_ok());
+
+    // Charge step 1 (40 units) -> OK; replay step 1 -> REPLAYED (zero double charge!)
+    let c1, ce1 = kboot_workflow::wf_budget_charge(db, wf_ag[..], "tool:search", 40, 2);
+    assert(ce1.is_ok() && c1 == kboot_workflow::WF_CHARGE_OK);
+    let c1r, ce1r = kboot_workflow::wf_budget_charge(db, wf_ag[..], "tool:search", 40, 2);
+    assert(ce1r.is_ok() && c1r == kboot_workflow::WF_CHARGE_REPLAYED);
+
+    // Exceeding remaining budget (70 > 60) -> WF_CHARGE_EXHAUSTED
+    let c_over, ce_over = kboot_workflow::wf_budget_charge(db, wf_ag[..], "tool:train", 70, 2);
+    assert(ce_over.is_err() && c_over == kboot_workflow::WF_CHARGE_EXHAUSTED);
+
+    // Stale policy_epoch (current=3 > guard=2, tool revoked!) -> WF_CHARGE_REVOKED
+    let c_rev, ce_rev = kboot_workflow::wf_budget_charge(db, wf_ag[..], "tool:deploy", 10, 3);
+    assert(ce_rev.is_err() && c_rev == kboot_workflow::WF_CHARGE_REVOKED);
+
+    // Valid step 2 (60 units -> total 100) -> OK
+    let c2, ce2 = kboot_workflow::wf_budget_charge(db, wf_ag[..], "tool:eval", 60, 2);
+    assert(ce2.is_ok() && c2 == kboot_workflow::WF_CHARGE_OK);
+
+    // Cooperative cancel blocks any further step charges
+    let canc_ok, canc_e = kboot_workflow::wf_cancel(db, wf_ag[..], "user_requested");
+    assert(canc_e.is_ok() && canc_ok);
+    let c3, ce3 = kboot_workflow::wf_budget_charge(db, wf_ag[..], "tool:post", 1, 2);
+    assert(ce3.is_err() && c3 == kboot_workflow::WF_CHARGE_CANCELLED);
+    var gmax: i64 = 0; var gspent: i64 = 0; var gcanc = false;
+    assert(kboot_workflow::wf_guard_status(db, wf_ag[..], gmax, gspent, gcanc));
+    assert(gmax == 100 && gspent == 100 && gcanc);
+
     print("kboot_workflow tests passed");
 }
