@@ -879,3 +879,17 @@ fn wf_guard_status(db: const kboot_orm::Db&, workflow_id: const u8[:],
     cancelled_out = kboot_orm::sqlite_col_int(sel, 2) != 0;
     return true;
 }
+
+// Run an external AI/Agent step guarded by `wf_budget_charge`:
+// - On fresh admission (`WF_CHARGE_OK`): executes `Action()`.
+// - On crash replay (`WF_CHARGE_REPLAYED`): skips duplicate side-effect and returns `WF_CHARGE_REPLAYED`.
+// - On exhausted/cancelled/revoked: halts before executing `Action()` and returns the guard status + error.
+fn wf_run_guarded_step<Action>(db: const kboot_orm::Db&, workflow_id: const u8[:], step_name: const u8[:],
+                               units: i64, current_policy_epoch: i64) -> i32, kboot_ddd::DomainError {
+    let st, err = wf_budget_charge(db, workflow_id, step_name, units, current_policy_epoch);
+    if kboot_ddd::is_err(err) { return st, err; }
+    if st == WF_CHARGE_REPLAYED { return WF_CHARGE_REPLAYED, kboot_ddd::ok_err(); }
+    let aerr = Action();
+    if kboot_ddd::is_err(aerr) { return st, aerr; }
+    return WF_CHARGE_OK, kboot_ddd::ok_err();
+}

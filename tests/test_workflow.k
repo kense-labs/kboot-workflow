@@ -382,5 +382,26 @@ fn main() {
     assert(kboot_workflow::wf_guard_status(db, wf_ag[..], gmax, gspent, gcanc));
     assert(gmax == 100 && gspent == 100 && gcanc);
 
+    // Budget-guarded external agent step runner (executes once, skips replay, halts when exhausted)
+    var wf_ag2: u8[>..] = [];
+    assert(kboot_workflow::wf_start(db, "agent_step_run", "orgA/proj1", "{}", wf_ag2).is_ok());
+    assert(kboot_workflow::wf_guard_init(db, wf_ag2[..], 50, 1).is_ok());
+    var tool_execs: i64 = 0;
+    let gs1, ge1 = kboot_workflow::wf_run_guarded_step(db, wf_ag2[..], "llm:plan", 30, 1) {
+        tool_execs += 1;
+        kboot_ddd::ok_err()
+    };
+    assert(ge1.is_ok() && gs1 == kboot_workflow::WF_CHARGE_OK && tool_execs == 1);
+    let gs1r, ge1r = kboot_workflow::wf_run_guarded_step(db, wf_ag2[..], "llm:plan", 30, 1) {
+        tool_execs += 1;
+        kboot_ddd::ok_err()
+    };
+    assert(ge1r.is_ok() && gs1r == kboot_workflow::WF_CHARGE_REPLAYED && tool_execs == 1);
+    let gs2, ge2 = kboot_workflow::wf_run_guarded_step(db, wf_ag2[..], "llm:over", 40, 1) {
+        tool_execs += 1;
+        kboot_ddd::ok_err()
+    };
+    assert(ge2.is_err() && gs2 == kboot_workflow::WF_CHARGE_EXHAUSTED && tool_execs == 1);
+
     print("kboot_workflow tests passed");
 }
