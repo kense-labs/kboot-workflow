@@ -893,3 +893,238 @@ fn wf_run_guarded_step<Action>(db: const kboot_orm::Db&, workflow_id: const u8[:
     if kboot_ddd::is_err(aerr) { return st, aerr; }
     return WF_CHARGE_OK, kboot_ddd::ok_err();
 }
+
+// ---------------------------------------------------------------------------
+// P4: Checkpointable Training Runner (KTrain TRN-01/02) &
+// Policy-Guarded Immutable Agent Decision Executor (KAgent AGT-01/02)
+// ---------------------------------------------------------------------------
+
+const TRAIN_STEP_SAVED:    i32 = 1;
+const TRAIN_STEP_REPLAYED: i32 = 2;
+const TRAIN_STALE_GEN:     i32 = 3;
+const TRAIN_CANCELLED:     i32 = 4;
+
+fn init_training_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
+    let e1 = kboot_orm::db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_train_runs (
+            run_id TEXT PRIMARY KEY,
+            dataset_sha256 TEXT NOT NULL,
+            total_steps BIGINT NOT NULL,
+            last_step BIGINT NOT NULL DEFAULT 0,
+            generation BIGINT NOT NULL DEFAULT 1,
+            cancelled BIGINT NOT NULL DEFAULT 0,
+            updated_at_ms BIGINT NOT NULL DEFAULT 0
+        );
+        """);
+    if kboot_ddd::is_err(e1) { return e1; }
+    return kboot_orm::db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_train_checkpoints (
+            run_id TEXT NOT NULL,
+            step_idx BIGINT NOT NULL,
+            generation BIGINT NOT NULL,
+            artifact_sha256 TEXT NOT NULL,
+            saved_at_ms BIGINT NOT NULL,
+            PRIMARY KEY (run_id, step_idx)
+        );
+        """);
+}
+
+fn train_run_init(db: const kboot_orm::Db&, run_id: const u8[:], dataset_sha256: const u8[:],
+                  total_steps: i64, generation: i64) -> kboot_ddd::DomainError {
+    if run_id.len == 0 || dataset_sha256.len != 64 || total_steps <= 0 || generation < 1 {
+        return kboot_ddd::err_validation("train_run", "valid run_id, 64-hex dataset_sha256, positive steps & gen required");
+    }
+    let st, es = kboot_orm::db_prepare(db, """
+        INSERT INTO _kboot_train_runs (run_id, dataset_sha256, total_steps, last_step, generation, cancelled, updated_at_ms)
+        VALUES (?, ?, ?, 0, ?, 0, ?)
+        ON CONFLICT(run_id) DO NOTHING
+        """);
+    if kboot_ddd::is_err(es) { return es; }
+    defer kboot_orm::sqlite_finalize(st);
+    let _ = kboot_orm::sqlite_bind_text(st, 1, run_id);
+    let _ = kboot_orm::sqlite_bind_text(st, 2, dataset_sha256);
+    let _ = kboot_orm::sqlite_bind_int(st, 3, total_steps);
+    let _ = kboot_orm::sqlite_bind_int(st, 4, generation);
+    let _ = kboot_orm::sqlite_bind_int(st, 5, kboot_ddd::now_ms());
+    if kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_DONE { return kboot_ddd::err_infra("train_init", "failed initializing train run"); }
+    return kboot_ddd::ok_err();
+}
+
+// Persist a training checkpoint atomically: rejects stale generation artifacts, deduplicates replays,
+// and blocks writes after cancellation.
+fn train_checkpoint_save(db: const kboot_orm::Db&, run_id: const u8[:], step_idx: i64,
+                         expected_gen: i64, artifact_sha256: const u8[:]) -> i32, kboot_ddd::DomainError {
+    if run_id.len == 0 || step_idx <= 0 || artifact_sha256.len != 64 {
+        return 0, kboot_ddd::err_validation("checkpoint", "valid run_id, positive step_idx & 64-hex artifact_sha256 required");
+    }
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return 0, eb; }
+    let sel, es = kboot_orm::db_prepare(db, "SELECT generation, cancelled, last_step FROM _kboot_train_runs WHERE run_id = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { let _ = kboot_orm::db_rollback(db); return 0, es; }
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, run_id);
+    if kboot_orm::sqlite_step(sel) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(sel);
+        let _ = kboot_orm::db_rollback(db);
+        return 0, kboot_ddd::err_not_found("train_run", "training run not found");
+    }
+    let cur_gen = kboot_orm::sqlite_col_int(sel, 0);
+    let canc = kboot_orm::sqlite_col_int(sel, 1) != 0;
+    let last_step = kboot_orm::sqlite_col_int(sel, 2);
+    kboot_orm::sqlite_finalize(sel);
+
+    if canc { let _ = kboot_orm::db_rollback(db); return TRAIN_CANCELLED, kboot_ddd::err_concurrency("training run cancelled"); }
+    if expected_gen != cur_gen { let _ = kboot_orm::db_rollback(db); return TRAIN_STALE_GEN, kboot_ddd::err_concurrency("stale training artifact generation rejected"); }
+
+    let dup, ed = kboot_orm::db_prepare(db, "SELECT artifact_sha256 FROM _kboot_train_checkpoints WHERE run_id = ? AND step_idx = ? LIMIT 1");
+    if kboot_ddd::is_err(ed) { let _ = kboot_orm::db_rollback(db); return 0, ed; }
+    let _ = kboot_orm::sqlite_bind_text(dup, 1, run_id);
+    let _ = kboot_orm::sqlite_bind_int(dup, 2, step_idx);
+    if kboot_orm::sqlite_step(dup) == kboot_orm::SQLITE_ROW {
+        var ex_sha: u8[>..] = []; kboot_orm::stmt_text(dup, 0, ex_sha);
+        kboot_orm::sqlite_finalize(dup);
+        let _ = kboot_orm::db_rollback(db);
+        if ex_sha[..] == artifact_sha256 { return TRAIN_STEP_REPLAYED, kboot_ddd::ok_err(); }
+        return 0, kboot_ddd::err_concurrency("checkpoint step replay hash mismatch");
+    }
+    kboot_orm::sqlite_finalize(dup);
+
+    let now = kboot_ddd::now_ms();
+    let ins, ei = kboot_orm::db_prepare(db, """
+        INSERT INTO _kboot_train_checkpoints (run_id, step_idx, generation, artifact_sha256, saved_at_ms)
+        VALUES (?, ?, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(ei) { let _ = kboot_orm::db_rollback(db); return 0, ei; }
+    let _ = kboot_orm::sqlite_bind_text(ins, 1, run_id);
+    let _ = kboot_orm::sqlite_bind_int(ins, 2, step_idx);
+    let _ = kboot_orm::sqlite_bind_int(ins, 3, cur_gen);
+    let _ = kboot_orm::sqlite_bind_text(ins, 4, artifact_sha256);
+    let _ = kboot_orm::sqlite_bind_int(ins, 5, now);
+    let irc = kboot_orm::sqlite_step(ins);
+    kboot_orm::sqlite_finalize(ins);
+    if irc != kboot_orm::SQLITE_DONE { let _ = kboot_orm::db_rollback(db); return 0, kboot_ddd::err_infra("ckpt_ins", "failed saving checkpoint"); }
+
+    let next_last = if step_idx > last_step { step_idx } else { last_step };
+    let up, eu = kboot_orm::db_prepare(db, "UPDATE _kboot_train_runs SET last_step = ?, updated_at_ms = ? WHERE run_id = ?");
+    if kboot_ddd::is_err(eu) { let _ = kboot_orm::db_rollback(db); return 0, eu; }
+    let _ = kboot_orm::sqlite_bind_int(up, 1, next_last);
+    let _ = kboot_orm::sqlite_bind_int(up, 2, now);
+    let _ = kboot_orm::sqlite_bind_text(up, 3, run_id);
+    let _ = kboot_orm::sqlite_step(up);
+    kboot_orm::sqlite_finalize(up);
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return 0, ec; }
+    return TRAIN_STEP_SAVED, kboot_ddd::ok_err();
+}
+
+// Idempotent single-release training cancel: returns true ONLY on the first transition to cancelled=1.
+fn train_run_cancel(db: const kboot_orm::Db&, run_id: const u8[:]) -> bool, kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return false, eb; }
+    let up, eu = kboot_orm::db_prepare(db, "UPDATE _kboot_train_runs SET cancelled = 1, updated_at_ms = ? WHERE run_id = ? AND cancelled = 0");
+    if kboot_ddd::is_err(eu) { let _ = kboot_orm::db_rollback(db); return false, eu; }
+    let _ = kboot_orm::sqlite_bind_int(up, 1, kboot_ddd::now_ms());
+    let _ = kboot_orm::sqlite_bind_text(up, 2, run_id);
+    let urc = kboot_orm::sqlite_step(up);
+    kboot_orm::sqlite_finalize(up);
+    let first = urc == kboot_orm::SQLITE_DONE && kboot_orm::sqlite_changes(db.handle) > 0;
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return false, ec; }
+    return first, kboot_ddd::ok_err();
+}
+
+fn train_resume_state(db: const kboot_orm::Db&, run_id: const u8[:], dataset_sha_out: u8[>..]&,
+                      last_step_out: i64&, gen_out: i64&, cancelled_out: bool&) -> bool {
+    dataset_sha_out.clear();
+    let sel, es = kboot_orm::db_prepare(db, "SELECT dataset_sha256, last_step, generation, cancelled FROM _kboot_train_runs WHERE run_id = ? LIMIT 1");
+    if kboot_ddd::is_err(es) { return false; }
+    defer kboot_orm::sqlite_finalize(sel);
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, run_id);
+    if kboot_orm::sqlite_step(sel) != kboot_orm::SQLITE_ROW { return false; }
+    kboot_orm::stmt_text(sel, 0, dataset_sha_out);
+    last_step_out = kboot_orm::sqlite_col_int(sel, 1);
+    gen_out = kboot_orm::sqlite_col_int(sel, 2);
+    cancelled_out = kboot_orm::sqlite_col_int(sel, 3) != 0;
+    return true;
+}
+
+// Append-only immutable Agent authorization & budget decision log (KAgent AGT-01/02).
+fn init_agent_decision_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
+    return kboot_orm::db_exec(db, """
+        CREATE TABLE IF NOT EXISTS _kboot_agent_decisions (
+            workflow_id TEXT NOT NULL,
+            seq BIGINT NOT NULL,
+            step_name TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            policy_epoch BIGINT NOT NULL,
+            units BIGINT NOT NULL,
+            reason TEXT NOT NULL DEFAULT '',
+            decided_at_ms BIGINT NOT NULL,
+            PRIMARY KEY (workflow_id, seq)
+        );
+        """);
+}
+
+fn agent_record_decision(db: const kboot_orm::Db&, workflow_id: const u8[:], step_name: const u8[:],
+                         tool_name: const u8[:], allowed: bool, policy_epoch: i64,
+                         units: i64, reason: const u8[:]) -> kboot_ddd::DomainError {
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    var next_seq: i64 = 1;
+    let ps, eps = kboot_orm::db_prepare(db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM _kboot_agent_decisions WHERE workflow_id = ?");
+    if kboot_ddd::is_err(eps) { let _ = kboot_orm::db_rollback(db); return eps; }
+    let _ = kboot_orm::sqlite_bind_text(ps, 1, workflow_id);
+    if kboot_orm::sqlite_step(ps) == kboot_orm::SQLITE_ROW { next_seq = kboot_orm::sqlite_col_int(ps, 0); }
+    kboot_orm::sqlite_finalize(ps);
+
+    let ins, ei = kboot_orm::db_prepare(db, """
+        INSERT INTO _kboot_agent_decisions (workflow_id, seq, step_name, tool_name, decision, policy_epoch, units, reason, decided_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """);
+    if kboot_ddd::is_err(ei) { let _ = kboot_orm::db_rollback(db); return ei; }
+    let _ = kboot_orm::sqlite_bind_text(ins, 1, workflow_id);
+    let _ = kboot_orm::sqlite_bind_int(ins, 2, next_seq);
+    let _ = kboot_orm::sqlite_bind_text(ins, 3, step_name);
+    let _ = kboot_orm::sqlite_bind_text(ins, 4, tool_name);
+    let _ = kboot_orm::sqlite_bind_text(ins, 5, if allowed { "ALLOW" } else { "DENY" });
+    let _ = kboot_orm::sqlite_bind_int(ins, 6, policy_epoch);
+    let _ = kboot_orm::sqlite_bind_int(ins, 7, units);
+    let _ = kboot_orm::sqlite_bind_text(ins, 8, reason);
+    let _ = kboot_orm::sqlite_bind_int(ins, 9, kboot_ddd::now_ms());
+    let _ = kboot_orm::sqlite_step(ins);
+    kboot_orm::sqlite_finalize(ins);
+    return kboot_orm::db_commit(db);
+}
+
+// Guarded Agent tool execution: enforces live tool authorization + budget guard, logs immutable decision,
+// and guarantees zero tool side-effect when unauthorized, revoked, cancelled, or budget-exhausted.
+fn agent_execute_tool_guarded<ToolFn>(db: const kboot_orm::Db&, workflow_id: const u8[:],
+                                      step_name: const u8[:], tool_name: const u8[:],
+                                      tool_authorized: bool, units: i64,
+                                      current_policy_epoch: i64) -> i32, kboot_ddd::DomainError {
+    if !tool_authorized {
+        let _ = agent_record_decision(db, workflow_id, step_name, tool_name, false, current_policy_epoch, 0, "tool_revoked");
+        return WF_CHARGE_REVOKED, kboot_ddd::err_forbidden("agent tool authorization revoked");
+    }
+    let st, err = wf_budget_charge(db, workflow_id, step_name, units, current_policy_epoch);
+    if kboot_ddd::is_err(err) {
+        let _ = agent_record_decision(db, workflow_id, step_name, tool_name, false, current_policy_epoch, 0, err.message[..]);
+        return st, err;
+    }
+    if st == WF_CHARGE_REPLAYED {
+        return WF_CHARGE_REPLAYED, kboot_ddd::ok_err();
+    }
+    let _ = agent_record_decision(db, workflow_id, step_name, tool_name, true, current_policy_epoch, units, "ok");
+    let terr = ToolFn();
+    if kboot_ddd::is_err(terr) { return st, terr; }
+    return WF_CHARGE_OK, kboot_ddd::ok_err();
+}
+
+fn agent_decision_count(db: const kboot_orm::Db&, workflow_id: const u8[:], decision: const u8[:]) -> i64 {
+    let sel, es = kboot_orm::db_prepare(db, "SELECT count(*) FROM _kboot_agent_decisions WHERE workflow_id = ? AND decision = ?");
+    if kboot_ddd::is_err(es) { return 0; }
+    defer kboot_orm::sqlite_finalize(sel);
+    let _ = kboot_orm::sqlite_bind_text(sel, 1, workflow_id);
+    let _ = kboot_orm::sqlite_bind_text(sel, 2, decision);
+    return if kboot_orm::sqlite_step(sel) == kboot_orm::SQLITE_ROW { kboot_orm::sqlite_col_int(sel, 0) } else { 0 };
+}

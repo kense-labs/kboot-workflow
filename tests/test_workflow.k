@@ -403,5 +403,50 @@ fn main() {
     };
     assert(ge2.is_err() && gs2 == kboot_workflow::WF_CHARGE_EXHAUSTED && tool_execs == 1);
 
+    // P4: Checkpointable Training Runner (KTrain TRN-01/02)
+    assert(kboot_workflow::init_training_tables(db).is_ok());
+    let ds_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let ck1_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let ck2_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    assert(kboot_workflow::train_run_init(db, "trn_1", ds_sha, 10, 2).is_ok());
+    let ts1, te1 = kboot_workflow::train_checkpoint_save(db, "trn_1", 1, 2, ck1_sha);
+    assert(te1.is_ok() && ts1 == kboot_workflow::TRAIN_STEP_SAVED);
+    let ts1r, te1r = kboot_workflow::train_checkpoint_save(db, "trn_1", 1, 2, ck1_sha);
+    assert(te1r.is_ok() && ts1r == kboot_workflow::TRAIN_STEP_REPLAYED);
+    // Stale generation artifact rejected!
+    let ts_st, te_st = kboot_workflow::train_checkpoint_save(db, "trn_1", 2, 1, ck2_sha);
+    assert(te_st.is_err() && ts_st == kboot_workflow::TRAIN_STALE_GEN);
+    // Concurrent cancel releases once; subsequent checkpoint rejected!
+    let tc1, etc1 = kboot_workflow::train_run_cancel(db, "trn_1"); assert(etc1.is_ok() && tc1);
+    let tc2, etc2 = kboot_workflow::train_run_cancel(db, "trn_1"); assert(etc2.is_ok() && !tc2);
+    let ts_c, te_c = kboot_workflow::train_checkpoint_save(db, "trn_1", 2, 2, ck2_sha);
+    assert(te_c.is_err() && ts_c == kboot_workflow::TRAIN_CANCELLED);
+    var rds: u8[>..] = []; var rstep: i64 = 0; var rgen: i64 = 0; var rcanc = false;
+    assert(kboot_workflow::train_resume_state(db, "trn_1", rds, rstep, rgen, rcanc));
+    assert(rds[..] == ds_sha && rstep == 1 && rgen == 2 && rcanc);
+
+    // P4: Guarded Agent Tool Execution & Immutable Decision Ledger (KAgent AGT-01/02)
+    assert(kboot_workflow::init_agent_decision_tables(db).is_ok());
+    var wf_agt: u8[>..] = [];
+    assert(kboot_workflow::wf_start(db, "kagent_run", "orgA/app", "{}", wf_agt).is_ok());
+    assert(kboot_workflow::wf_guard_init(db, wf_agt[..], 40, 1).is_ok());
+    var ag_side_fx: i64 = 0;
+    let ag1, e_ag1 = kboot_workflow::agent_execute_tool_guarded(db, wf_agt[..], "step1", "kfs.read", true, 25, 1) {
+        ag_side_fx += 1; kboot_ddd::ok_err()
+    };
+    assert(e_ag1.is_ok() && ag1 == kboot_workflow::WF_CHARGE_OK && ag_side_fx == 1);
+    // Mid-run tool revocation -> zero side-effect + immutable DENY decision recorded!
+    let ag2, e_ag2 = kboot_workflow::agent_execute_tool_guarded(db, wf_agt[..], "step2", "kfs.delete", false, 5, 1) {
+        ag_side_fx += 1; kboot_ddd::ok_err()
+    };
+    assert(e_ag2.is_err() && ag2 == kboot_workflow::WF_CHARGE_REVOKED && ag_side_fx == 1);
+    // Budget exhaustion -> zero side-effect + immutable DENY decision recorded!
+    let ag3, e_ag3 = kboot_workflow::agent_execute_tool_guarded(db, wf_agt[..], "step3", "kfs.read", true, 30, 1) {
+        ag_side_fx += 1; kboot_ddd::ok_err()
+    };
+    assert(e_ag3.is_err() && ag3 == kboot_workflow::WF_CHARGE_EXHAUSTED && ag_side_fx == 1);
+    assert(kboot_workflow::agent_decision_count(db, wf_agt[..], "ALLOW") == 1);
+    assert(kboot_workflow::agent_decision_count(db, wf_agt[..], "DENY") == 2);
+
     print("kboot_workflow tests passed");
 }
