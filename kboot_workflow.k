@@ -571,6 +571,10 @@ fn wf_fail(db: const kboot_orm::Db&, workflow_id: const u8[:], error_msg: const 
     return kboot_ddd::ok_err();
 }
 
+checkfree fn wf_is_terminal_status(status: const u8[:]) -> bool {
+    return status == "completed" || status == "failed" || status == "cancelled";
+}
+
 fn wf_status(db: const kboot_orm::Db&, workflow_id: const u8[:], status_out: u8[>..]&) -> bool {
     let stmt, err = kboot_orm::db_prepare(db, "SELECT status FROM _kboot_workflows WHERE id = ? LIMIT 1");
     if kboot_ddd::is_err(err) { return false; }

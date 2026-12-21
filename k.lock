@@ -1,8 +1,8 @@
 KLOCK	1
 project	kboot_workflow	.	0.5.0	e10001a9e3899874db5d572749d8d2f698d704fb9c24f90c2127f00794f2144e
-git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	b1b50ef92a05d0c3702945b229e84e00229702ce	41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	main
-git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	38c6f892a331b95fb054210ca9820974edec7ea1	10a8f6398f44e0415d8f11eca483900d502ba36f6a960fc4417130ab05de0c68	main
+git	kboot_ddd	https://github.com/kense-labs/kboot-ddd	0.5.0	91d4077cff5293b33bfd49caf80df3d801a1994b	ac1dfd6dc57a2ed4ce970876b0f5becc2a0ed5b3bbc62f3ea8e790e70ed83733	main
+git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	e1ad24743f6feb7eb09fdfd5a162610634c8d020	4796de04022388ed2e2ffd7a0e15b1ad17fbcbaf51c28ccc773fc4a412c10052	main
 edge	0	1	run	main
 edge	0	2	run	main
 edge	2	1	run	main
-checksum	3358b9da9cc39006d85ed70c0b87b05445afc807f4ad0a38267ba3901de7481d
+checksum	1738a6ad252edec130464691faeb3f7aa3db6028ff6747c59bcec402f797ccf8
