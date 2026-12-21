@@ -9,7 +9,9 @@ import json;
 import kboot_ddd;
 import kboot_orm;
 
-decorator WorkflowDef(name: const u8[:], version: i64) on fn;
+// Async-First default workflow decorator (`on async fn`) + `*Sync` escape hatch (`on fn`)
+decorator WorkflowDef(name: const u8[:], version: i64) on async fn;
+decorator WorkflowDefSync(name: const u8[:], version: i64) on fn;
 
 fn init_workflow_tables(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
     let e_lock = kboot_orm::init_cache_and_lock_tables(db);
@@ -589,7 +591,7 @@ fn wf_status(db: const kboot_orm::Db&, workflow_id: const u8[:], status_out: u8[
 //   fn kboot_workflows::payout_saga(db: const kboot_orm::Db&, ctx: Ctx&, workflow_id: const u8[:]) -> bool
 // ---------------------------------------------------------------------------
 
-fn dispatch_workflow<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, workflow_id: const u8[:]) -> bool, kboot_ddd::DomainError {
+fn dispatch_workflow_sync<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, workflow_id: const u8[:]) -> bool, kboot_ddd::DomainError {
     // Acquire per-workflow lease BEFORE inspecting status so concurrent runners never race past terminal checks
     var lk = kboot_orm::DistributedLock { .. };
     let got_lk, elk = wf_acquire_lease(db, workflow_id, 30000, kboot_ddd::now_ms(), lk);
@@ -615,7 +617,7 @@ fn dispatch_workflow<Ctx>(db: const kboot_orm::Db&, ctx: Ctx&, workflow_id: cons
     if wf_st[..] == "completed" { return true, kboot_ddd::ok_err(); }
     if wf_st[..] == "failed" { return false, kboot_ddd::ok_err(); }
 
-    const for <Name, Runner, Meta> in decorated<WorkflowDef, namespace kboot_workflows> {
+    const for <Name, Runner, Meta> in decorated<WorkflowDefSync, namespace kboot_workflows> {
         if Meta.name == wf_name[..] {
             let done = Runner(db, ctx, workflow_id);
             return done, kboot_ddd::ok_err();
@@ -628,6 +630,14 @@ fn workflows_manifest_json(out: u8[>..]&) {
     out.push('[');
     var count: i64 = 0;
     const for <Name, Runner, Meta> in decorated<WorkflowDef, namespace kboot_workflows> {
+        if count > 0 { out.push(','); }
+        out.append("{\"handler\":"); json::format_string(out, Name);
+        out.append(",\"name\":"); json::format_string(out, Meta.name);
+        out.append(",\"version\":"); json::format_int(out, Meta.version);
+        out.push('}');
+        count += 1;
+    }
+    const for <Name, Runner, Meta> in decorated<WorkflowDefSync, namespace kboot_workflows> {
         if count > 0 { out.push(','); }
         out.append("{\"handler\":"); json::format_string(out, Name);
         out.append(",\"name\":"); json::format_string(out, Meta.name);
@@ -1130,10 +1140,8 @@ fn agent_decision_count(db: const kboot_orm::Db&, workflow_id: const u8[:], deci
 }
 
 // ---------------------------------------------------------------------------
-// Async-First `@AsyncWorkflowDef`, Non-Blocking Signal Wait & `WorkflowRunGuard`
+// Async-First `@WorkflowDef`, Non-Blocking Signal Wait & `WorkflowRunGuard`
 // ---------------------------------------------------------------------------
-
-decorator AsyncWorkflowDef(name: const u8[:]) on async fn;
 
 struct WorkflowRunGuard {
     db: kboot_orm::Db = kboot_orm::Db { .. },
@@ -1195,10 +1203,10 @@ async fn wf_wait_signal_async(db: kboot_orm::Db, workflow_id: const u8[:], signa
     return false;
 }
 
-// Compile-time async workflow dispatcher for `@AsyncWorkflowDef("name")` in `namespace kboot_workflows`.
-// Handler signature: `async fn kboot_workflows::my_wf(db: kboot_orm::Db, ctx: Ctx&, wf_id: const u8[:]) -> bool`
+// Primary Async-First workflow dispatcher for `@WorkflowDef("name", version)` in `namespace kboot_workflows`.
+// Handler signature: `async fn kboot_workflows::my_wf(db: kboot_orm::Db, ctx: const Ctx&, wf_id: const u8[:]) -> bool`
 // (returns true if completed, false if parked waiting on signal/sleep).
-async fn dispatch_async_workflow<Ctx>(db: kboot_orm::Db, ctx: Ctx&, workflow_id: const u8[:]) -> bool {
+async fn dispatch_workflow<Ctx>(db: kboot_orm::Db, ctx: const Ctx&, workflow_id: const u8[:]) -> bool {
     var wf_name: u8[>..] = [];
     {
         using var st = kboot_orm::db_stmt_using(db, "SELECT workflow_name FROM _kboot_workflows WHERE id = ? LIMIT 1");
@@ -1208,7 +1216,7 @@ async fn dispatch_async_workflow<Ctx>(db: kboot_orm::Db, ctx: Ctx&, workflow_id:
         kboot_orm::stmt_text(st.stmt, 0, wf_name);
     }
     using var run = wf_run_guard_open(db, workflow_id);
-    const for <Name, Handler, Meta> in decorated<AsyncWorkflowDef, namespace kboot_workflows> {
+    const for <Name, Handler, Meta> in decorated<WorkflowDef, namespace kboot_workflows> {
         if wf_name[..] == Meta.name {
             let done = await Handler(db, ctx, workflow_id);
             if done {
@@ -1220,4 +1228,8 @@ async fn dispatch_async_workflow<Ctx>(db: kboot_orm::Db, ctx: Ctx&, workflow_id:
         }
     }
     return false;
+}
+
+async fn dispatch_async_workflow<Ctx>(db: kboot_orm::Db, ctx: const Ctx&, workflow_id: const u8[:]) -> bool {
+    return await dispatch_workflow(db, ctx, workflow_id);
 }
